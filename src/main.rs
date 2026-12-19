@@ -1,16 +1,17 @@
 /* objectives that need to happen:
  * --- nice to add features ---
  * supported file type validation
- * read env vars to get download and config path
- * update it so that each curl command will be pushed on to it's own thread
+ * error reporting
  */
 
 use curl::easy::Easy;
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    thread, usize, vec,
+    io::{self, BufRead, BufReader, Write},
+    sync::Mutex,
+    thread, usize,
 };
 use url::Url;
 
@@ -20,10 +21,11 @@ fn err_out(args: fmt::Arguments<'_>) {
 }
 
 #[inline(always)]
-fn remove_were<T>(vector: &mut Vec<T>, mut predicate: impl FnMut(&T) -> bool) {
+fn remove_were<T>(vector: &mut HashSet<T>, mut predicate: impl FnMut(&T) -> bool) {
     vector.retain(|item| !predicate(item));
 }
 
+#[derive(Hash, PartialEq, Eq, Clone)]
 struct RemoteImage {
     name: String,
     link: String,
@@ -32,22 +34,31 @@ struct RemoteImage {
 impl RemoteImage {
     const MAX_DOWNLOAD_SIZE: usize = 128 * 1024 * 1024;
 
+    fn validate(&self) -> bool {
+        self.validate_name() && self.validate_link()
+    }
+
+    fn validate_name(&self) -> bool {
+        !&self.name.is_empty()
+    }
+
     fn validate_link(&self) -> bool {
         Url::parse(&self.link).is_ok()
     }
 
-    fn get_image(self, download_path: &str) {
+    fn get_image(self, download_path: &str) -> Result<(), io::Error> {
         let mut image_buff: Vec<u8> = Vec::new();
 
         let mut download_request = Easy::new();
         match download_request.url(&self.link) {
             Ok(_) => {}
-            Err(_) => {
+            Err(err) => {
                 err_out(format_args!("err processing {}", self.link));
-                return;
+                return Err(err.into());
             }
         }
         let _ = download_request.fail_on_error(true);
+        let _ = download_request.follow_location(true);
 
         let mut too_large = false;
         {
@@ -62,28 +73,26 @@ impl RemoteImage {
             });
             match transfer.perform() {
                 Ok(_) => {}
-                Err(_) => {
-                    return;
+                Err(err) => {
+                    return Err(err.into());
                 }
             };
         }
         if image_buff.is_empty() || too_large {
             image_buff.clear();
-            return;
+            return Ok(());
         }
         let path = download_path.to_owned().to_string() + "/" + &self.name;
         let image_file = OpenOptions::new().write(true).create_new(true).open(&path);
-        if let Ok(mut image_file) = image_file {
-            match image_file.write_all(&image_buff) {
-                Ok(_) => {}
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    err_out(format_args!("error writing to {path}"));
-                }
-            };
-        } else {
-            err_out(format_args!("error creating file at {path}"));
-        }
+        match image_file?.write_all(&image_buff) {
+            Ok(_) => {}
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                err_out(format_args!("error writing to {path}"));
+                return Err(err);
+            }
+        };
+        return Ok(());
     }
 }
 
@@ -140,37 +149,33 @@ fn get_download_path() -> String {
     }
 }
 
-fn process_config_file() -> Option<Vec<RemoteImage>> {
+fn process_config_file() -> Option<HashSet<RemoteImage>> {
     let config_path = get_config_path();
-    let mut config_file = get_config_file(&config_path);
-    let mut buff = String::new();
-    let len = config_file.read_to_string(&mut buff);
-    if len.is_err() {
-        return None;
-    }
-    let mut named_files = vec![];
-    buff.trim().split("\n").for_each(|x| {
-        if let Some(loc) = x.find("|") {
-            let (name, link) = x.split_at(loc);
-            let pot_remote_img = RemoteImage {
+    let config_file = get_config_file(&config_path);
+    let buf_config = BufReader::new(config_file);
+    let mut named_files: HashSet<RemoteImage> = HashSet::new();
+
+    for line in buf_config.lines().flatten() {
+        if let Some((name, link)) = line.split_once("|") {
+            let potential_image = RemoteImage {
                 name: name.trim().to_string(),
-                link: link.replace("|", "").trim().to_string(),
+                link: link.trim().to_string(),
             };
-            if pot_remote_img.validate_link() {
-                named_files.push(pot_remote_img);
-            } else {
-                err_out(format_args!("{} is an invalid URL", &pot_remote_img.link));
-            }
-        } else {
-            if x.is_empty() {
-                err_out(format_args!("empty line detected"));
+            if potential_image.validate() {
+                named_files.insert(potential_image);
             } else {
                 err_out(format_args!(
-                    "err: malformed line in the configuration: {x}"
+                    "{} : {} contains invalid values hence skipping",
+                    &potential_image.name, &potential_image.link
                 ));
             }
+        } else if line.is_empty() {
+            err_out(format_args!("empty line found"));
+        } else {
+            err_out(format_args!("{line} is an invalid entry, skipping for now"));
         }
-    });
+    }
+
     return Some(named_files);
 }
 
@@ -188,17 +193,41 @@ fn main() {
                 && let Some(str_name) = file_name.to_str()
                 && str_name == ri.name.as_str()
             {
-                println!("skipping {} because it is already existing", ri.name);
+                println!("skipping {} because it already exists", ri.name);
                 return true;
             }
             return false;
         });
     }
 
+    let max_threads = match thread::available_parallelism() {
+        Ok(val) => val.get(),
+        Err(_) => 4,
+    };
+    let items = Mutex::new(named_files.into_iter());
     thread::scope(|s| {
-        for item in named_files {
+        let items = &items;
+        for _ in 0..max_threads {
             s.spawn(|| {
-                item.get_image(&download_path);
+                loop {
+                    let count = {
+                        let items = items.lock().unwrap();
+                        items.len()
+                    };
+                    let item = {
+                        let mut items = items.lock().unwrap();
+                        items.next()
+                    };
+
+                    let Some(item) = item else {
+                        break;
+                    };
+                    let name = item.name.clone();
+                    println!("{count} downloading {name}");
+                    if let Err(error) = item.get_image(&download_path) {
+                        err_out(format_args!("{} failed with error {}", name, error.kind()));
+                    }
+                }
             });
         }
     });
