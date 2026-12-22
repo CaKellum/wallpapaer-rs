@@ -193,7 +193,6 @@ fn main() {
                 && let Some(str_name) = file_name.to_str()
                 && str_name == ri.name.as_str()
             {
-                println!("skipping {} because it already exists", ri.name);
                 return true;
             }
             return false;
@@ -210,10 +209,6 @@ fn main() {
         for _ in 0..max_threads {
             s.spawn(|| {
                 loop {
-                    let count = {
-                        let items = items.lock().unwrap();
-                        items.len()
-                    };
                     let item = {
                         let mut items = items.lock().unwrap();
                         items.next()
@@ -223,7 +218,6 @@ fn main() {
                         break;
                     };
                     let name = item.name.clone();
-                    println!("{count} downloading {name}");
                     if let Err(error) = item.get_image(&download_path) {
                         err_out(format_args!("{} failed with error {}", name, error.kind()));
                     }
